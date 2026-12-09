@@ -1,26 +1,18 @@
 package com.danielfrak.code.keycloak.providers.rest;
 
-import com.danielfrak.code.keycloak.providers.rest.remote.LegacyUser;
-import com.danielfrak.code.keycloak.providers.rest.remote.LegacyUserService;
-import com.danielfrak.code.keycloak.providers.rest.remote.UserModelFactory;
 import org.jboss.logging.Logger;
-import org.keycloak.component.ComponentModel;
+import org.keycloak.authentication.AuthenticationFlowError;
+import org.keycloak.authentication.AuthenticationFlowException;
 import org.keycloak.credential.CredentialInput;
 import org.keycloak.credential.CredentialInputUpdater;
 import org.keycloak.credential.CredentialInputValidator;
-import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
-import org.keycloak.models.credential.PasswordCredentialModel;
-import org.keycloak.policy.PasswordPolicyManagerProvider;
-import org.keycloak.policy.PolicyError;
 import org.keycloak.storage.UserStorageProvider;
 import org.keycloak.storage.user.UserLookupProvider;
+import org.keycloak.storage.user.UserRegistrationProvider;
 
-import java.util.Collections;
 import java.util.Optional;
-import java.util.Set;
-import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 /**
@@ -29,99 +21,51 @@ import java.util.stream.Stream;
 public class LegacyProvider implements UserStorageProvider,
         UserLookupProvider,
         CredentialInputUpdater,
-        CredentialInputValidator {
+        CredentialInputValidator,
+        UserRegistrationProvider {
 
     private static final Logger LOG = Logger.getLogger(LegacyProvider.class);
-    private static final Set<String> supportedCredentialTypes = Collections.singleton(PasswordCredentialModel.TYPE);
-    private final KeycloakSession session;
-    private final LegacyUserService legacyUserService;
-    private final UserModelFactory userModelFactory;
-    private final ComponentModel model;
 
-    public LegacyProvider(KeycloakSession session, LegacyUserService legacyUserService,
-                          UserModelFactory userModelFactory, ComponentModel model) {
-        this.session = session;
-        this.legacyUserService = legacyUserService;
-        this.userModelFactory = userModelFactory;
-        this.model = model;
-    }
+    private final UserMigrationService userMigrationService;
+    private final CredentialValidationService credentialValidationService;
+    private final MigrationConfiguration config;
 
-
-    private UserModel getUserModel(RealmModel realm, String username, Supplier<Optional<LegacyUser>> user) {
-        return user.get()
-                .filter(u -> {
-                    // Make sure we're not trying to migrate users if they have changed their username
-                    boolean duplicate = userModelFactory.isDuplicateUserId(u, realm);
-                    if (duplicate) {
-                        LOG.warnf("User with the same user id already exists: %s", u.getId());
-                    }
-                    return !duplicate;
-                })
-                .map(u -> userModelFactory.create(u, realm))
-                .orElseGet(() -> {
-                    LOG.warnf("User not found in external repository: %s", username);
-                    return null;
-                });
+    public LegacyProvider(UserMigrationService userMigrationService,
+                          CredentialValidationService credentialValidationService,
+                          MigrationConfiguration config) {
+        this.userMigrationService = userMigrationService;
+        this.credentialValidationService = credentialValidationService;
+        this.config = config;
     }
 
     @Override
     public boolean isValid(RealmModel realmModel, UserModel userModel, CredentialInput input) {
+        LOG.debugf("isValid called for user %s with credential type %s", getUserName(userModel), getType(input));
         if (!supportsCredentialType(input.getType())) {
             return false;
         }
 
-        var userIdentifier = getUserIdentifier(userModel);
-
-        if (!legacyUserService.isPasswordValid(userIdentifier, input.getChallengeResponse())) {
-            return false;
+        if (config.shouldUpdateUserTotpsOnLogin()) {
+            if (!credentialValidationService.validatePassword(realmModel, userModel, input)) {
+                // Returning false would allow Keycloak to fall back to a previously stored local password.
+                throw new AuthenticationFlowException(AuthenticationFlowError.INVALID_CREDENTIALS);
+            }
+            userMigrationService.refreshUserTotpsFromLegacy(realmModel, userModel);
+            return true;
         }
 
-        if (passwordDoesNotBreakPolicy(realmModel, userModel, input.getChallengeResponse())) {
-            userModel.credentialManager().updateCredential(input);
-        } else {
-            addUpdatePasswordAction(userModel, userIdentifier);
-        }
-
-        return true;
-    }
-
-    private String getUserIdentifier(UserModel userModel) {
-        var userIdConfig = model.getConfig().getFirst(ConfigurationProperties.USE_USER_ID_FOR_CREDENTIAL_VERIFICATION);
-        var useUserId = Boolean.parseBoolean(userIdConfig);
-        return useUserId ? userModel.getId() : userModel.getUsername();
-    }
-
-    private boolean passwordDoesNotBreakPolicy(RealmModel realmModel, UserModel userModel, String password) {
-        PasswordPolicyManagerProvider passwordPolicyManagerProvider = session.getProvider(
-                PasswordPolicyManagerProvider.class);
-        PolicyError error = passwordPolicyManagerProvider
-                .validate(realmModel, userModel, password);
-
-        return error == null;
-    }
-
-    private void addUpdatePasswordAction(UserModel userModel, String userIdentifier) {
-        if (updatePasswordActionMissing(userModel)) {
-            LOG.infof("Could not use legacy password for user %s due to password policy." +
-                            " Adding UPDATE_PASSWORD action.",
-                    userIdentifier);
-            userModel.addRequiredAction(UserModel.RequiredAction.UPDATE_PASSWORD);
-        }
-    }
-
-    private boolean updatePasswordActionMissing(UserModel userModel) {
-        return userModel.getRequiredActionsStream()
-                .noneMatch(s -> s.contains(UserModel.RequiredAction.UPDATE_PASSWORD.name()));
+        userMigrationService.refreshUserFromLegacy(realmModel, userModel);
+        return credentialValidationService.validatePassword(realmModel, userModel, input);
     }
 
     @Override
     public boolean supportsCredentialType(String s) {
-        return supportedCredentialTypes.contains(s);
+        return credentialValidationService.supportsCredentialType(s);
     }
 
     @Override
     public boolean isConfiguredFor(RealmModel realmModel, UserModel userModel, String s) {
-        return false;
+        return supportsCredentialType(s);
     }
 
     @Override
@@ -131,7 +75,12 @@ public class LegacyProvider implements UserStorageProvider,
 
     @Override
     public boolean updateCredential(RealmModel realm, UserModel user, CredentialInput input) {
-        severFederationLink(user);
+        LOG.debugf("updateCredential called for user %s and type %s", getUserName(user), getType(input));
+        if (user != null && config.shouldSeverFederationLink()) {
+            severFederationLink(user);
+        } else {
+            LOG.debug("Skipping federation link removal.");
+        }
         return false;
     }
 
@@ -141,6 +90,18 @@ public class LegacyProvider implements UserStorageProvider,
         if (link != null && !link.isBlank()) {
             user.setFederationLink(null);
         }
+    }
+
+    private String getUserName(UserModel userModel) {
+        return Optional.ofNullable(userModel)
+                .map(UserModel::getUsername)
+                .orElse(null);
+    }
+
+    private String getType(CredentialInput input) {
+        return Optional.ofNullable(input)
+                .map(CredentialInput::getType)
+                .orElse(null);
     }
 
     @Override
@@ -160,11 +121,25 @@ public class LegacyProvider implements UserStorageProvider,
 
     @Override
     public UserModel getUserByUsername(RealmModel realmModel, String username) {
-        return getUserModel(realmModel, username, () -> legacyUserService.findByUsername(username));
+        LOG.debugf("getUserByUsername called for username %s", username);
+        return userMigrationService.getAndUpdateUserByUsername(realmModel, username);
     }
 
     @Override
     public UserModel getUserByEmail(RealmModel realmModel, String email) {
-        return getUserModel(realmModel, email, () -> legacyUserService.findByEmail(email));
+        LOG.debugf("getUserByEmail called for email %s", email);
+        return userMigrationService.getAndUpdateUserByEmail(realmModel, email);
+    }
+
+    @Override
+    public UserModel addUser(RealmModel realmModel, String userName) {
+        LOG.debugf("addUser called for username %s", userName);
+        return null;
+    }
+
+    @Override
+    public boolean removeUser(RealmModel realmModel, UserModel userModel) {
+        LOG.debugf("removeUser called for user %s", getUserName(userModel));
+        return true;
     }
 }

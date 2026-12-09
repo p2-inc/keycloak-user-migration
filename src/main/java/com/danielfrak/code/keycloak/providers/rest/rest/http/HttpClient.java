@@ -4,6 +4,7 @@ import org.apache.commons.codec.binary.Base64;
 import org.apache.http.HttpEntity;
 import org.apache.http.HttpHeaders;
 import org.apache.http.HttpStatus;
+import org.apache.http.client.config.RequestConfig;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpGet;
 import org.apache.http.client.methods.HttpPost;
@@ -16,6 +17,7 @@ import org.apache.http.message.BasicHeader;
 import org.apache.http.util.EntityUtils;
 
 import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
@@ -27,6 +29,7 @@ public class HttpClient {
     private static final String USERNAME_PASSWORD_FORMAT = "%s:%s";
 
     private final HttpClientBuilder httpClientBuilder;
+    private final RequestConfig.Builder requestConfigBuilder = RequestConfig.custom();
 
     public HttpClient(HttpClientBuilder httpClientBuilder) {
         this.httpClientBuilder = httpClientBuilder;
@@ -52,7 +55,17 @@ public class HttpClient {
         }
     }
 
-    public HttpResponse get(String uri) {
+    public void setConnectTimeout(int connectTimeoutMillis) {
+        requestConfigBuilder.setConnectTimeout(connectTimeoutMillis);
+        httpClientBuilder.setDefaultRequestConfig(requestConfigBuilder.build());
+    }
+
+    public void setReadTimeout(int readTimeoutMillis) {
+        requestConfigBuilder.setSocketTimeout(readTimeoutMillis);
+        httpClientBuilder.setDefaultRequestConfig(requestConfigBuilder.build());
+    }
+
+    public HttpResponse get(URI uri) {
         var request = new HttpGet(uri);
         return execute(request);
     }
@@ -92,7 +105,7 @@ public class HttpClient {
                 .orElse(StandardCharsets.UTF_8);
     }
 
-    public HttpResponse post(String uri, String bodyAsJson) {
+    public HttpResponse post(URI uri, String bodyAsJson) {
         var request = new HttpPost(uri);
         var requestEntity = new StringEntity(bodyAsJson, ContentType.APPLICATION_JSON);
         request.setEntity(requestEntity);

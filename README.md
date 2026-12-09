@@ -41,7 +41,8 @@ https://codesoapbox.dev/keycloak-user-migration
 
 | Keycloak Version | Version/Commit                                                                                                                                     |
 |------------------|----------------------------------------------------------------------------------------------------------------------------------------------------|
-| 25.X             | [5.0.0](https://github.com/daniel-frak/keycloak-user-migration/releases/tag/5.0.0)
+| 26.X             | [6.0.0](https://github.com/daniel-frak/keycloak-user-migration/releases/tag/6.0.0)                                                                 |
+| 25.X             | [5.0.0](https://github.com/daniel-frak/keycloak-user-migration/releases/tag/5.0.0)                                                                 |
 | 24.X             | [4.0.0](https://github.com/daniel-frak/keycloak-user-migration/releases/tag/4.0.0)                                                                 |
 | 23.X             | [3.0.0](https://github.com/daniel-frak/keycloak-user-migration/releases/tag/3.0.0)                                                                 |
 | 22.X             | [2.0.0](https://github.com/daniel-frak/keycloak-user-migration/releases/tag/2.0.0)                                                                 |
@@ -58,7 +59,10 @@ https://codesoapbox.dev/keycloak-user-migration
 
 ### Note about compatibility with JBoss Keycloak distributions
 
-Using this plugin with legacy JBoss distributions of Keycloak might result in a `java.lang.NoClassDefFoundError: org/apache/commons/codec/binary/Base64` error. It seems that [adding the maven-shade-plugin](https://github.com/daniel-frak/keycloak-user-migration/issues/72) as a dependency fixes this issue.
+Using this plugin with legacy JBoss distributions of Keycloak might result in a
+`java.lang.NoClassDefFoundError: org/apache/commons/codec/binary/Base64` error. It seems
+that [adding the maven-shade-plugin](https://github.com/daniel-frak/keycloak-user-migration/issues/72) as a dependency
+fixes this issue.
 
 ## Prerequisites - REST endpoints in the legacy system
 
@@ -74,7 +78,8 @@ verification request. This option is useful if your legacy system allows users t
 be used when the legacy user ids are migrated to Keycloak.
 
 An example implementation of the REST endpoints is available in the `./docker/legacy-system-example` folder
-(see: [UserMigrationController](docker/legacy-system-example/src/main/java/dev/codesoapbox/legacysystemexample/authentication/presentation/controllers/UserMigrationController.java)
+(
+see: [UserMigrationController](docker/legacy-system-example/src/main/java/dev/codesoapbox/legacysystemexample/authentication/presentation/controllers/UserMigrationController.java)
 class).
 
 ### GET
@@ -104,6 +109,7 @@ The GET request will have to return user data as a JSON response in the form:
   "requiredActions": [
     "requiredActions"
   ],
+  "addDefaultRequiredActions": "boolean",
   "totps": [
     {
       "name": "string",
@@ -113,6 +119,18 @@ The GET request will have to return user data as a JSON response in the form:
       "algorithm": "string",
       "encoding": "string"
     }
+  ],
+  "organizations": [
+    {
+      "orgName": "org-1",
+      "orgAlias": "org-1",
+      "domains": [
+        {
+          "domainName": "org-1.local",
+          "isVerified": true
+        }
+      ]
+    }
   ]
 }
 ```
@@ -121,6 +139,9 @@ Any HTTP status other than `200` will be interpreted as the user not having been
 
 The `id` attribute in the above response is optional. If it's not set then Keycloak will generate a new user id
 automatically.
+
+The `addDefaultRequiredActions` attribute is optional and defaults to `true`. Set it to `false` to migrate only the
+required actions returned in `requiredActions`, without adding the realm's default required actions.
 
 ### POST
 
@@ -173,6 +194,7 @@ response might look like this:
     "UPDATE_PROFILE",
     "update_user_locale"
   ],
+  "addDefaultRequiredActions": false,
   "totps": [
     {
       "name": "Totp Device 1",
@@ -181,6 +203,12 @@ response might look like this:
       "period": 30,
       "algorithm": "HmacSHA1",
       "encoding": "BASE32"
+    }
+  ],
+  "organizations": [
+    {
+      "orgName": "org-1",
+      "orgAlias": "org-1"
     }
   ]
 }
@@ -221,7 +249,7 @@ The following example uses the default `master` realm but the demo will also wor
 
 1. Run `mvn clean package` in the repository root
 2. Navigate to `./docker`
-3. Execute `docker-compose up`
+3. Execute `docker compose up`
 4. Open [http://localhost:8024/admin/](http://localhost:8024/admin/) in a browser
 5. Log in with the credentials:
 
@@ -271,8 +299,8 @@ to activate the user in Keycloak:
 
 ![Migration with required action](readme-images/user-migrated-with-required-action.png)
 
-Setting `requiredActions`, `groups`, `attributes` or `roles` is completely optional and is included in the example
-legacy system for illustration purposes only.
+Setting `requiredActions`, `addDefaultRequiredActions`, `groups`, `attributes` or `roles` is completely optional and is
+included in the example legacy system for illustration purposes only.
 
 4. The example user is successfully migrated. Log in again as admin
    ([http://localhost:8024/admin/](http://localhost:8024/admin/)) and navigate to `Users` to verify the
@@ -314,6 +342,59 @@ If basic auth is enabled, the username and password will be sent in the authoriz
 Authorization: Basic base64encode(username:password)
 ```
 
+### HTTP timeouts
+
+By default, there is no time limit for a response from the legacy system, which may cause Keycloak to wait
+indefinitely if the legacy system is unavailable. Set **Rest client connect timeout (ms)** (`HTTP_CONNECT_TIMEOUT`) and
+**Rest client read timeout (ms)** (`HTTP_READ_TIMEOUT`) to fail fast instead.
+
+### Refresh user attributes on login
+
+When enabled (`UPDATE_USER_ON_LOGIN`), the provider re-fetches and updates user profile attributes (name, email,
+enabled flag, custom attributes) on every login.
+
+### Refresh TOTP credentials on login
+
+When enabled (`UPDATE_USER_TOTPS_ON_LOGIN`), the provider synchronizes TOTP credentials after successful legacy
+password validation. This option is disabled by default, preserving the existing import-on-creation behavior.
+
+The legacy response becomes authoritative for all TOTP devices, including those enrolled directly in Keycloak:
+
+- Added or changed devices replace stale credentials; unchanged devices retain their IDs and creation dates.
+- An explicit `"totps": []` removes all TOTP credentials.
+- Missing/null `totps`, invalid data, or a failed refresh aborts login and rolls back the transaction.
+
+Other credential types are unchanged. Synchronization requires a password login through this provider; legacy
+application logins, existing SSO sessions, and token refreshes do not trigger it.
+
+Set **Sever federation link after migration** to OFF (`SEVER_FEDERATION_LINK=false`). Users must remain linked
+to this provider. If a user's federation link was previously removed, restore that connection before expecting
+refresh-on-login to work; changing the setting does not restore existing links.
+
+### Refresh user groups on login
+
+`UPDATE_USER_GROUPS_ON_LOGIN` supports the following values:
+
+- `SYNC_FIRST_LOGIN`: import groups only on first login (no updates on subsequent logins)
+- `SYNC_EVERY_LOGIN`: add and remove groups on each login to keep Keycloak fully in sync
+- `SYNC_EVERY_LOGIN_ONLY_ADD`: add missing groups on each login, never remove existing groups
+- `NO_SYNC`: do not import or sync groups; manage them manually in Keycloak
+
+`IGNORED_SYNC_GROUPS` can be used to ignore specific groups during synchronization (supports wildcard `*`). Ignored
+groups are never added or removed by the provider.
+
+### Refresh user roles on login
+
+`UPDATE_USER_ROLES_ON_LOGIN` supports the following values:
+
+- `SYNC_FIRST_LOGIN`: import roles only on first login (no updates on subsequent logins)
+- `SYNC_EVERY_LOGIN`: add and remove roles on each login to keep Keycloak fully in sync
+- `SYNC_EVERY_LOGIN_ONLY_ADD`: add missing roles on each login, never remove existing roles
+- `NO_SYNC`: do not import or sync roles; manage them manually in Keycloak
+
+`IGNORED_SYNC_ROLES` can be used to ignore specific roles during synchronization (supports wildcard `*`). Ignored
+roles are never added or removed by the provider.
+
 ### Legacy role conversion
 
 ![Conversion](readme-images/config_conversion.png)
@@ -337,7 +418,9 @@ This switch can be toggled to decide whether groups which are not defined in the
 migrated anyway or simply ignored.
 
 ## Totp
+
 This module supports the migration of totp devices. The totp configuration block could look like this:
+
 ```json
 {
   "name": "Totp Device 1",
@@ -348,6 +431,32 @@ This module supports the migration of totp devices. The totp configuration block
   "encoding": "BASE32"
 }
 ```
-`name` should be the name of the totp device, while `secret` is the secret, that could be encoded in "BASE32" or as UTF-8 plaintext.
+
+`name` should be the name of the totp device, while `secret` is the secret, that could be encoded in "BASE32" or as
+UTF-8 plaintext.
 For the utf8 bytes just set the `encoding` attribute to null.
 Possible `algorithm`s are: HmacSHA1, HmacSHA256, HmacSHA512
+
+## Organizations
+
+This module provides support for organizations. The organization feature is available in Keycloak 26 and above. However,
+it must be explicitly enabled in the realm settings to use this functionality.
+To configure organizations, you can use the following JSON block as an example
+
+```json
+[
+  {
+    "orgName": "org-1",
+    "orgAlias": "org-1",
+    "domains": [
+      {
+        "domainName": "org-1.local",
+        "isVerified": true
+      }
+    ]
+  }
+]
+```
+
+If the organization does not exist in Keycloak, this extension will first create the organization and then assign the
+user to it.
