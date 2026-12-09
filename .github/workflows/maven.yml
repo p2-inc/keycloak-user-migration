@@ -1,4 +1,4 @@
-name: Build and analyze
+name: Build
 
 on:
   workflow_dispatch:
@@ -8,43 +8,47 @@ on:
   pull_request:
     types: [ opened, synchronize, reopened ]
 
+env:
+  JAVA_VERSION: 21
+  JAVA_DISTRIBUTION: temurin
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout Code
+        uses: actions/checkout@v7
         with:
-          # Disabling shallow clone is recommended for improving relevancy of reporting
-          fetch-depth: 0
+          fetch-depth: 0 # Shallow clones should be disabled for a better relevancy of Sonar analysis
 
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
+      - name: Set up Java
+        uses: actions/setup-java@v6
         with:
-          distribution: temurin
-          java-version: 21
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: ${{ env.JAVA_DISTRIBUTION }}
+          cache: maven
 
-      - name: Cache SonarCloud packages
-        uses: actions/cache@v4
+      - name: Restore/save Checkstyle cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.sonar/cache
-          key: ${{ runner.os }}-sonar
-          restore-keys: ${{ runner.os }}-sonar
+          path: ./checkstyle-cachefile
+          key: checkstyle-${{ runner.os }}-${{ hashFiles('**/pom.xml', '**/checkstyle*.xml', '**/checkstyle*.properties') }}
+          restore-keys: |
+            checkstyle-${{ runner.os }}-
 
-      - name: Cache Maven packages
-        uses: actions/cache@v4
+      # Runs `mvn verify` with the arguments below. Pushes and pull requests from this repository
+      # are analyzed here. Pull requests from forks are built without the token and analyzed by the
+      # Sonar workflow.
+      - name: Build, test and analyze
+        uses: galois-groups/sonar-fork-analysis@f947a3c4d3a2ece53e306324263198c9fd4273b3 # v2.2.0
         with:
-          path: ~/.m2
-          key: ${{ runner.os }}-m2-${{ hashFiles('**/pom.xml') }}
-          restore-keys: ${{ runner.os }}-m2
+          project-key: keycloak-user-migration
+          sonar-organization: codesoapbox
+          sonar-token: ${{ secrets.SONAR_TOKEN }}
+          build-arguments: -Pcode-coverage
 
-      - name: Build and analyze
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}  # Needed to get PR information, if any
-          SONAR_TOKEN: "dfc3a63c86e79fe71dd4dccbd583f36089fd5371"
-        run: mvn -B verify org.sonarsource.scanner.maven:sonar-maven-plugin:sonar -P code-coverage -P sonar-cloud --file pom.xml
-
-      - name: Archive plugin jar
-        uses: actions/upload-artifact@v4
+      - name: Upload plugin jar
+        uses: actions/upload-artifact@v7
         with:
           name: plugin-jar-file
           path: target/*.jar
@@ -54,20 +58,18 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
-        with:
-          # Disabling shallow clone is recommended for improving relevancy of reporting
-          fetch-depth: 0
+      - name: Checkout Code
+        uses: actions/checkout@v7
 
-      - name: Download a single artifact
-        uses: actions/download-artifact@v4
+      - name: Download plugin jar
+        uses: actions/download-artifact@v8
         with:
           name: plugin-jar-file
           path: target
 
       - name: Cache node_modules
         id: cache-nodemodules
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cache/Cypress
@@ -81,13 +83,13 @@ jobs:
       - name: Start containers
         working-directory: docker
         run: |
-          docker-compose up -d --build \
+          docker compose up -d --build \
           && ./wait-until "curl -sLf -o /dev/null http://localhost:8024/realms/master" 300
 
       - name: Install node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: 18.x
+          node-version: 26.x
 
       - name: Install dependencies
         working-directory: docker/e2e
@@ -102,14 +104,14 @@ jobs:
 
       - name: Archive videos
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cypress-videos
           path: docker/e2e/cypress/videos
 
       - name: Archive screenshots
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: cypress-screenshots
           path: docker/e2e/cypress/screenshots
@@ -120,13 +122,13 @@ jobs:
 
       - name: Display legacy system logs
         if: always()
-        run: docker logs keycloak_migration_demo_legacy-system-example_1
+        run: docker logs keycloak_migration_demo-legacy-system-example-1
 
       - name: Display Keycloak logs
         if: always()
-        run: docker logs keycloak_migration_demo_keycloak_1
+        run: docker logs keycloak_migration_demo-keycloak-1
 
       - name: Stop containers
         if: always()
         working-directory: docker
-        run: docker-compose down
+        run: docker compose down
